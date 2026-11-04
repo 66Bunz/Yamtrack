@@ -1,7 +1,6 @@
 from http import HTTPStatus as HTTP  # noqa: N814
 
 from django.conf import settings
-from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -39,7 +38,7 @@ from api.helpers import (
     InvalidSortError,
     apply_validated_fields,
     build_lists_by_item_id,
-    error_response,
+    check_sync_available,
     fetch_episode_metadata,
     fetch_results_all_types,
     fetch_results_for_type,
@@ -52,7 +51,6 @@ from api.helpers import (
     parse_sort_filter,
     parse_status_param,
     require_update_fields,
-    save_validated_fields,
     validate_media_path,
 )
 from api.schemas import (
@@ -153,23 +151,14 @@ class MediaListView(drf_views.APIView):
         sort_filter = request.GET.get("sort", "")
         exclude = parse_excluded_items(request)
 
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
         status = parse_status_param(status)
-        if status is None:
-            return Response(
-                {"detail": "Invalid status"},
-                status=HTTP.BAD_REQUEST,
-            )
 
         sort, sort_order = parse_sort_filter(sort_filter)
 
         if media_type:
-            error = validate_media_path(media_type, complete=True)
-            if error is not None:
-                return error
+            validate_media_path(media_type, complete=True)
 
         try:
             if media_type:
@@ -257,22 +246,13 @@ class MediaTypeListView(drf_views.APIView):
         status = request.GET.get("status", "")
         search = request.GET.get("search", "")
         sort_filter = request.GET.get("sort", "")
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
         status = parse_status_param(status)
-        if status is None:
-            return Response(
-                {"detail": "Invalid status"},
-                status=HTTP.BAD_REQUEST,
-            )
 
         sort, sort_order = parse_sort_filter(sort_filter)
 
-        error = validate_media_path(media_type, complete=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, complete=True)
 
         try:
             results = fetch_results_for_type(
@@ -322,9 +302,7 @@ class MediaTypeListView(drf_views.APIView):
     )
     def post(self, request, media_type):
         """Track a new media item of a specific media type."""
-        error = validate_media_path(media_type, complete=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, complete=True)
 
         if not request.data:
             return Response(
@@ -411,9 +389,7 @@ class MediaTypeListView(drf_views.APIView):
                 status=HTTP.BAD_REQUEST,
             )
 
-        error = validate_media_path(media_type, source, complete=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source, complete=True)
 
         required = {
             MediaTypes.SEASON.value: ("season_number",),
@@ -430,18 +406,13 @@ class MediaTypeListView(drf_views.APIView):
 
     @staticmethod
     def _get_or_create_provider_item(media_type, media_id, source, season_number):
-        """Fetch provider metadata and return ``(item, error_response)``."""
-        try:
-            metadata = services.get_media_metadata(
-                media_type,
-                media_id,
-                source,
-                [season_number],
-            )
-        except Exception as e:  # noqa: BLE001
-            return None, error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
+        """Fetch provider metadata and get or create the item."""
+        metadata = services.get_media_metadata(
+            media_type,
+            media_id,
+            source,
+            [season_number],
+        )
 
         defaults = {"title": metadata.get("title"), "image": metadata.get("image")}
         item, _ = Item.objects.get_or_create(
@@ -452,13 +423,8 @@ class MediaTypeListView(drf_views.APIView):
             defaults=defaults,
         )
 
-        try:
-            item.save()
-        except Exception as e:  # noqa: BLE001
-            return None, error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
-        return item, None
+        item.save()
+        return item
 
     def _track_provider(self, request, data, media_type, source):
         """Track a media item coming from a provider."""
@@ -470,14 +436,12 @@ class MediaTypeListView(drf_views.APIView):
         if media_type == MediaTypes.EPISODE.value:
             return self._track_provider_episode(request, data, source)
 
-        item, error = self._get_or_create_provider_item(
+        item = self._get_or_create_provider_item(
             media_type,
             media_id,
             source,
             data.get("season_number"),
         )
-        if error is not None:
-            return error
 
         model = MEDIA_TYPE_COMPLETE_MODEL_MAP.get(media_type)
         if (
@@ -509,14 +473,12 @@ class MediaTypeListView(drf_views.APIView):
         season_number = data["season_number"]
         episode_number = data["episode_number"]
 
-        season_metadata, _, error = fetch_episode_metadata(
+        season_metadata, _ = fetch_episode_metadata(
             media_id,
             source,
             season_number,
             episode_number,
         )
-        if error is not None:
-            return error
 
         if Episode.objects.filter(
             related_season__user=request.user,
@@ -536,26 +498,19 @@ class MediaTypeListView(drf_views.APIView):
                 status=HTTP.CONFLICT,
             )
 
-        try:
-            # If a watch fails, it is rolled back
-            with transaction.atomic():
-                season = get_or_create_provider_season(
-                    request.user,
-                    media_id,
-                    source,
-                    season_number,
-                    season_metadata,
-                )
-                episode = season.watch(
-                    episode_number,
-                    data.get("end_date", timezone.now()),
-                    data.get("notes") or "",
-                )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                "An error occurred while tracking the episode.",
-                HTTP.INTERNAL_SERVER_ERROR,
-                e,
+        # If a watch fails, it is rolled back
+        with transaction.atomic():
+            season = get_or_create_provider_season(
+                request.user,
+                media_id,
+                source,
+                season_number,
+                season_metadata,
+            )
+            episode = season.watch(
+                episode_number,
+                data.get("end_date", timezone.now()),
+                data.get("notes") or "",
             )
 
         return Response(MediaSerializer(episode).data, status=HTTP.CREATED)
@@ -620,22 +575,14 @@ class MediaDetailView(drf_views.APIView):
         """Delete a tracked media item and all its consumptions."""
         user = request.user
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            user,
+            media_id,
+            media_type,
+            source,
+        )
         if not user_medias:
             return Response(
                 {"detail": "Media not found or not tracked."},
@@ -671,29 +618,15 @@ class MediaDetailView(drf_views.APIView):
         """Retrieve details of a specific media for the authenticated user."""
         user = request.user
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            media_metadata = services.get_media_metadata(media_type, media_id, source)
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
-        try:
-            user_medias = BasicMedia.objects.filter_media_prefetch(
-                user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        media_metadata = services.get_media_metadata(media_type, media_id, source)
+        user_medias = BasicMedia.objects.filter_media_prefetch(
+            user,
+            media_id,
+            media_type,
+            source,
+        )
         if (
             "related" in media_metadata
             and media_metadata["related"] is not None
@@ -742,25 +675,6 @@ class MediaDetailView(drf_views.APIView):
         ).data
         return Response(serialized, status=HTTP.OK)
 
-    @staticmethod
-    def _update_media(media, data, media_type, media_id, source):
-        """Fetch metadata and save validated fields.
-
-        Return a ``(media_metadata, error_response)`` tuple; one of them is None.
-        """
-        try:
-            media_metadata = services.get_media_metadata(media_type, media_id, source)
-        except Exception as e:  # noqa: BLE001
-            return None, error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
-        return media_metadata, save_validated_fields(
-            media,
-            data,
-            "Failed to update media.",
-        )
-
     @extend_schema(
         operation_id="media_detail_patch",
         summary="Update media",
@@ -788,22 +702,14 @@ class MediaDetailView(drf_views.APIView):
         """Update a tracked media item."""
         user = request.user
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            user,
+            media_id,
+            media_type,
+            source,
+        )
         if not user_medias:
             return Response(
                 {"detail": "Media not found or not tracked."},
@@ -824,15 +730,11 @@ class MediaDetailView(drf_views.APIView):
         data = serializer.validated_data
         require_update_fields(data)
 
-        media_metadata, error = self._update_media(
-            media,
-            data,
-            media_type,
-            media_id,
-            source,
-        )
-        if error is not None:
-            return error
+        media_metadata = services.get_media_metadata(media_type, media_id, source)
+        apply_validated_fields(media, data)
+
+        media.save()
+        media.refresh_from_db()
 
         if (
             "related" in media_metadata
@@ -883,13 +785,9 @@ class MediaChangesHistoryView(drf_views.APIView):
     )
     def get(self, request, media_type, source, media_id):
         """Retrieve changes history timeline entries for a specific media."""
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
         user_medias = BasicMedia.objects.filter_media(
             request.user,
@@ -950,9 +848,7 @@ class MediaTypeChangesHistoryDetailView(drf_views.APIView):
     )
     def get(self, request, media_type, history_id):
         """Retrieve the changes history record for a specific media."""
-        error = validate_media_path(media_type, complete=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, complete=True)
 
         try:
             record = get_changes_history_entry(media_type, history_id, request.user)
@@ -989,9 +885,7 @@ class MediaTypeChangesHistoryDetailView(drf_views.APIView):
     )
     def delete(self, request, media_type, history_id):
         """Delete the changes history record for a specific media."""
-        error = validate_media_path(media_type, complete=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, complete=True)
 
         try:
             delete_changes_history_entry(media_type, history_id, request.user)
@@ -1032,26 +926,16 @@ class MediaConsumptionHistoryView(drf_views.APIView):
     )
     def get(self, request, media_type, source, media_id):
         """Retrieve the history timeline for a specific media."""
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                request.user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
         if not user_medias:
             return Response(
                 {"detail": "Media not found or not tracked."},
@@ -1099,9 +983,7 @@ class MediaConsumptionHistoryView(drf_views.APIView):
     )
     def post(self, request, media_type, source, media_id):
         """Add a new consumption entry for a media item."""
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
         if media_type in (MediaTypes.TV.value, MediaTypes.SEASON.value):
             return Response(
@@ -1121,17 +1003,12 @@ class MediaConsumptionHistoryView(drf_views.APIView):
         if data["status"] == MediaStatusChoices.COMPLETED:
             data.setdefault("end_date", timezone.now())
 
-        try:
-            tracked = BasicMedia.objects.filter_media(
-                request.user,
-                media_id,
-                media_type,
-                source,
-            ).first()
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
+        tracked = BasicMedia.objects.filter_media(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        ).first()
         if tracked is None:
             return Response(
                 {"detail": "Media not found or not tracked."},
@@ -1179,22 +1056,14 @@ class MediaConsumptionEntryDetailView(drf_views.APIView):
     )
     def delete(self, request, media_type, source, media_id, consumption_id):
         """Delete a specific consumption history entry for a specific media."""
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                request.user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                "Internal Server Error.", HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
         consumption = user_medias.filter(id=consumption_id).first()
         if not consumption:
             return Response(
@@ -1232,22 +1101,14 @@ class MediaConsumptionEntryDetailView(drf_views.APIView):
     )
     def get(self, request, media_type, source, media_id, consumption_id):
         """Retrieve a specific consumption history entry for a specific media."""
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                request.user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
         consumption = user_medias.filter(id=consumption_id).first()
         if not consumption:
             return Response(
@@ -1291,22 +1152,14 @@ class MediaConsumptionEntryDetailView(drf_views.APIView):
     )
     def patch(self, request, media_type, source, media_id, consumption_id):
         """Update a specific consumption history entry for a specific media."""
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            user_medias = BasicMedia.objects.filter_media(
-                request.user,
-                media_id,
-                media_type,
-                source,
-            )
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        user_medias = BasicMedia.objects.filter_media(
+            request.user,
+            media_id,
+            media_type,
+            source,
+        )
         consumption = user_medias.filter(id=consumption_id).first()
         if not consumption:
             return Response(
@@ -1332,11 +1185,7 @@ class MediaConsumptionEntryDetailView(drf_views.APIView):
 
         apply_validated_fields(consumption, data)
 
-        try:
-            consumption.save()
-        except Exception as e:  # noqa: BLE001
-            return error_response(HTTP.BAD_REQUEST.phrase, HTTP.BAD_REQUEST, e)
-
+        consumption.save()
         consumption.refresh_from_db()
 
         serialized_data = HistorySerializer(
@@ -1375,13 +1224,9 @@ class MediaListsView(drf_views.APIView):
         """Retrieve the lists that a specific media is in."""
         user = request.user
 
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
         lists = get_item_lists(user, media_id, source, media_type)
         paginated_data = paginate_data(request, lists, limit, offset)
 
@@ -1421,9 +1266,7 @@ class MediaListDetailView(drf_views.APIView):
         """Remove a specific media from a specific list."""
         user = request.user
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
         try:
             user_list = (
@@ -1488,9 +1331,7 @@ class MediaListDetailView(drf_views.APIView):
         """Add a specific media to a specific list."""
         user = request.user
 
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
         try:
             user_list = (
@@ -1561,17 +1402,9 @@ class MediaRecommendationsView(drf_views.APIView):
     )
     def get(self, _, media_type, source, media_id):
         """Retrieve recommendations for a specific media."""
-        error = validate_media_path(media_type, source)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source)
 
-        try:
-            media_metadata = services.get_media_metadata(media_type, media_id, source)
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        media_metadata = services.get_media_metadata(media_type, media_id, source)
         recommendations = []
         if (
             "related" in media_metadata
@@ -1637,25 +1470,15 @@ class MediaSeasonsView(drf_views.APIView):
     def get(self, request, media_type, source, media_id):
         """Retrieve the history timeline for a specific media."""
         user = request.user
-        limit, offset, err = parse_limit_offset(request)
-        if err:
-            return err
+        limit, offset = parse_limit_offset(request)
 
-        error = validate_media_path(
+        validate_media_path(
             media_type,
             source,
             child_type=MediaTypes.SEASON.value,
         )
-        if error is not None:
-            return error
 
-        try:
-            media_metadata = services.get_media_metadata(media_type, media_id, source)
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
-
+        media_metadata = services.get_media_metadata(media_type, media_id, source)
         seasons = []
         if (
             "related" in media_metadata
@@ -1768,52 +1591,31 @@ class MediaSyncView(drf_views.APIView):
     )
     def post(self, _, media_type, source, media_id):
         """Trigger sync of metadata from provider (non-manual sources only)."""
-        error = validate_media_path(media_type, source, sync=True)
-        if error is not None:
-            return error
+        validate_media_path(media_type, source, sync=True)
 
         cache_key = f"{source}_{media_type}_{media_id}"
 
-        ttl = cache.ttl(cache_key)
-        if ttl is not None and ttl > (settings.CACHE_TIMEOUT - 3):
-            response = Response(
-                {
-                    "detail": (
-                        "The data was recently synced, please wait a few seconds."
-                    ),
-                },
-                status=HTTP.TOO_MANY_REQUESTS,
-            )
-            response["Retry-After"] = str(ttl)
-            return response
+        check_sync_available(cache_key)
 
-        cache.delete(cache_key)
+        metadata = services.get_media_metadata(
+            media_type,
+            media_id,
+            source,
+        )
 
-        try:
-            metadata = services.get_media_metadata(
-                media_type,
-                media_id,
-                source,
-            )
+        item, _ = Item.objects.update_or_create(
+            media_id=media_id,
+            source=source,
+            media_type=media_type,
+            defaults={
+                "title": metadata["title"],
+                "image": metadata["image"],
+            },
+        )
 
-            item, _ = Item.objects.update_or_create(
-                media_id=media_id,
-                source=source,
-                media_type=media_type,
-                defaults={
-                    "title": metadata["title"],
-                    "image": metadata["image"],
-                },
-            )
+        item.fetch_releases(delay=False)
 
-            item.fetch_releases(delay=False)
-
-            return Response(
-                {"detail": "Metadata synced successfully."},
-                status=HTTP.ACCEPTED,
-            )
-
-        except Exception as e:  # noqa: BLE001
-            return error_response(
-                HTTP.INTERNAL_SERVER_ERROR.phrase, HTTP.INTERNAL_SERVER_ERROR, e
-            )
+        return Response(
+            {"detail": "Metadata synced successfully."},
+            status=HTTP.ACCEPTED,
+        )
