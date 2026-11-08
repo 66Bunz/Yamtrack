@@ -95,6 +95,7 @@ from .users import (
     TokenResponseSerializer,
     UserProfileSerializer,
     UserUpdateSerializer,
+    WebUIPreferencesSerializer,
 )
 
 __all__ = [
@@ -171,5 +172,6 @@ __all__ = [
     "WatchEpisodeSerializer",
     "WatchMediaSerializer",
     "WatchSeasonSerializer",
+    "WebUIPreferencesSerializer",
     "serializer_map",
 ]
